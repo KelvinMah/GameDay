@@ -31,6 +31,7 @@ defaults:
 
 jobs:
   plan:
+    if: vars.AWS_REGION != ''
     runs-on: ubuntu-latest
     outputs:
       changes: ${{ steps.plan.outputs.exitcode == '2' }}
