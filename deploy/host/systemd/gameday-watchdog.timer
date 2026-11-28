@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the GameDay watchdog every 10 seconds
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=10s
+AccuracySec=1s
+Unit=gameday-watchdog.service
+
+[Install]
+WantedBy=timers.target

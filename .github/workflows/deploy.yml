@@ -1,0 +1,148 @@
+name: deploy
+
+# main -> CI -> build & push to ECR -> deploy to EC2 via SSM (canary + health
+# gate + on-host auto-rollback) -> external bake watching /health and the
+# CloudWatch alarm -> pipeline-level rollback if the bake fails.
+on:
+  push:
+    branches: [main]
+    paths: ["app/**", "deploy/host/**", "scripts/ci/**", ".github/workflows/deploy.yml"]
+  workflow_dispatch:
+    inputs:
+      bake_seconds:
+        description: Post-deploy bake period (seconds)
+        default: "180"
+
+permissions:
+  contents: read
+  id-token: write # GitHub OIDC -> AWS STS, no stored AWS keys
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false # never cancel a deploy halfway
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+  EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+  ARTIFACTS_BUCKET: ${{ vars.ARTIFACTS_BUCKET }}
+  HEALTH_ALARM_NAME: ${{ vars.HEALTH_ALARM_NAME }}
+  APP_URL: ${{ vars.APP_URL }}
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build-push:
+    name: build & push to ECR
+    needs: ci
+    runs-on: ubuntu-latest
+    environment: production
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - id: meta
+        run: echo "image=${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}:${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+      - name: skip if this SHA is already in ECR (tags are immutable)
+        id: exists
+        run: |
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+               --image-ids imageTag="$IMAGE_TAG" >/dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/setup-buildx-action@v3
+        if: steps.exists.outputs.found != 'true'
+      - name: build & push
+        if: steps.exists.outputs.found != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: app
+          push: true
+          tags: ${{ steps.meta.outputs.image }}
+          build-args: |
+            APP_VERSION=${{ env.IMAGE_TAG }}
+            GIT_SHA=${{ env.IMAGE_TAG }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+      - name: block on critical vulnerabilities
+        run: |
+          aws ecr wait image-scan-complete --repository-name "$ECR_REPOSITORY" --image-id imageTag="$IMAGE_TAG" || true
+          critical=$(aws ecr describe-image-scan-findings --repository-name "$ECR_REPOSITORY" \
+            --image-id imageTag="$IMAGE_TAG" \
+            --query 'imageScanFindings.findingSeverityCounts.CRITICAL' --output text 2>/dev/null || echo None)
+          echo "critical findings: $critical"
+          if [ "$critical" != "None" ] && [ "$critical" -gt 0 ]; then
+            echo "::error::$critical critical vulnerabilities in $IMAGE_TAG"; exit 1
+          fi
+
+  deploy:
+    name: deploy to EC2
+    needs: build-push
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.APP_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: start
+        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: sync host scripts to S3
+        run: aws s3 sync deploy/host/ "s3://$ARTIFACTS_BUCKET/host/" --delete --only-show-errors
+
+      - name: deploy (canary + health gate + auto-rollback on host)
+        id: host_deploy
+        run: |
+          set +e
+          # Fetch the newest ssm-deploy.sh first, then run it.
+          scripts/ci/ssm-run.sh "$EC2_INSTANCE_ID" 600 \
+            "aws s3 cp s3://$ARTIFACTS_BUCKET/host/ssm-deploy.sh /opt/gameday/bin/ssm-deploy.sh --region $AWS_REGION --only-show-errors && chmod +x /opt/gameday/bin/ssm-deploy.sh && /opt/gameday/bin/ssm-deploy.sh deploy $IMAGE_TAG"
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          case $code in
+            0) echo "deployed $IMAGE_TAG" ;;
+            2) echo "::error::canary rejected $IMAGE_TAG; live release untouched" ;;
+            3) echo "::error::$IMAGE_TAG failed after cutover; host rolled back automatically" ;;
+            *) echo "::error::deploy failed (exit $code)" ;;
+          esac
+          exit $code
+
+      - name: bake (external health + CloudWatch alarm)
+        id: bake
+        run: |
+          scripts/ci/bake.sh "$APP_URL" "$IMAGE_TAG" "${{ inputs.bake_seconds || '180' }}" \
+            "$HEALTH_ALARM_NAME" "${{ steps.start.outputs.epoch }}"
+
+      - name: rollback (bake failed)
+        if: failure() && steps.bake.outcome == 'failure'
+        run: scripts/ci/ssm-run.sh "$EC2_INSTANCE_ID" 600 "/opt/gameday/bin/ssm-deploy.sh rollback"
+
+      - name: record pipeline timing
+        if: always()
+        run: |
+          end=$(date +%s)
+          # From the commit being pushed to the deploy job finishing.
+          pushed=$(date -d "${{ github.event.head_commit.timestamp || github.event.repository.updated_at }}" +%s 2>/dev/null || echo "${{ steps.start.outputs.epoch }}")
+          total=$(( end - pushed ))
+          deploy_only=$(( end - ${{ steps.start.outputs.epoch }} ))
+          aws cloudwatch put-metric-data --namespace GameDay \
+            --metric-data "MetricName=PipelineDurationSeconds,Value=$total,Unit=Seconds" || true
+          {
+            echo "### Deploy ${IMAGE_TAG:0:7}"
+            echo "| result | host exit | commit→live (s) | deploy job (s) |"
+            echo "|---|---|---|---|"
+            echo "| ${{ job.status }} | ${{ steps.host_deploy.outputs.code }} | $total | $deploy_only |"
+          } >> "$GITHUB_STEP_SUMMARY"

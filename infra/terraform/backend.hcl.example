@@ -1,0 +1,6 @@
+# Copy to backend.hcl and fill from `terraform -chdir=infra/bootstrap output backend_config`.
+bucket         = "gameday-tfstate-123456789012-us-west-2"
+key            = "gameday/terraform.tfstate"
+region         = "us-west-2"
+dynamodb_table = "gameday-tf-lock"
+encrypt        = true

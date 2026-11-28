@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Minimal stateful fake of the docker CLI for testing the host scripts.
+
+State lives in $FAKE_DIR/docker.json. Supports exactly the subcommands the
+deploy/rollback/watchdog scripts use, with docker-like failure modes
+(port conflicts, name conflicts, missing containers, failed pulls).
+"""
+
+import json
+import os
+import sys
+from datetime import UTC, datetime
+
+STATE = os.path.join(os.environ["FAKE_DIR"], "docker.json")
+CALLS = os.path.join(os.environ["FAKE_DIR"], "docker_calls.log")
+
+
+def load():
+    if os.path.exists(STATE):
+        with open(STATE) as f:
+            return json.load(f)
+    return {"containers": {}, "images": []}
+
+
+def save(state):
+    with open(STATE, "w") as f:
+        json.dump(state, f, indent=1)
+
+
+def fail(msg, code=1):
+    print(f"Error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def now():
+    return datetime.now(UTC).isoformat()
+
+
+def main(argv):
+    with open(CALLS, "a") as f:
+        f.write(" ".join(argv) + "\n")
+    st = load()
+    cs = st["containers"]
+    cmd, args = argv[0], argv[1:]
+
+    if cmd == "login":
+        sys.stdin.read()
+        print("Login Succeeded")
+    elif cmd == "pull":
+        image = [a for a in args if not a.startswith("-")][-1]
+        if "missing" in image:
+            fail(f"manifest for {image} not found")
+        if image not in st["images"]:
+            st["images"].append(image)
+        print(image)
+    elif cmd == "run":
+        valued = {"--name", "--restart", "--memory", "-p", "--log-driver", "--log-opt", "-e", "--label"}
+        name = port = None
+        env = {}
+        i = 0
+        positional = []
+        while i < len(args):
+            a = args[i]
+            if a in valued:
+                v = args[i + 1]
+                if a == "--name":
+                    name = v
+                elif a == "-p":
+                    port = v.split(":")[0]
+                elif a == "-e":
+                    k, _, val = v.partition("=")
+                    env[k] = val
+                i += 2
+            elif a.startswith("-"):
+                i += 1
+            else:
+                positional.append(a)
+                i += 1
+        image = positional[0]
+        if name in cs:
+            fail(f'Conflict. The container name "/{name}" is already in use')
+        for other in cs.values():
+            if other["running"] and other["port"] == port:
+                fail(f"Bind for 0.0.0.0:{port} failed: port is already allocated")
+        if image not in st["images"]:
+            fail(f"Unable to find image '{image}' locally", 125)
+        cs[name] = {"image": image, "port": port, "running": True, "started_at": now(), "env": env}
+        print(f"{name}-id")
+    elif cmd == "inspect":
+        fmt = None
+        if args and args[0] == "-f":
+            fmt, args = args[1], args[2:]
+        name = args[0]
+        c = cs.get(name)
+        if c is None:
+            fail(f"No such object: {name}")
+        if fmt is None:
+            print(json.dumps([c]))
+        elif fmt == "{{.State.Running}}":
+            print("true" if c["running"] else "false")
+        elif fmt == "{{.Config.Image}}":
+            print(c["image"])
+        elif fmt == "{{.State.StartedAt}}":
+            print(c["started_at"])
+        else:
+            fail(f"unsupported format {fmt}")
+    elif cmd in ("stop", "start", "restart"):
+        name = args[-1]
+        c = cs.get(name)
+        if c is None:
+            fail(f"No such container: {name}")
+        if cmd == "stop":
+            c["running"] = False
+        else:
+            for other_name, other in cs.items():
+                if other_name != name and other["running"] and other["port"] == c["port"]:
+                    fail(f"Bind for 0.0.0.0:{c['port']} failed: port is already allocated")
+            c["running"] = True
+            c["started_at"] = now()
+        print(name)
+    elif cmd == "rm":
+        name = args[-1]
+        if name not in cs:
+            fail(f"No such container: {name}")
+        if cs[name]["running"] and "-f" not in args:
+            fail("cannot remove a running container")
+        del cs[name]
+        print(name)
+    elif cmd == "rename":
+        old, new = args
+        if old not in cs:
+            fail(f"No such container: {old}")
+        if new in cs:
+            fail("name in use")
+        cs[new] = cs.pop(old)
+    elif cmd == "logs":
+        print("fake log line")
+    elif cmd == "images":
+        repo = args[0]
+        tags = [img.rsplit(":", 1)[1] for img in reversed(st["images"]) if img.startswith(repo + ":")]
+        print("\n".join(tags))
+    elif cmd == "rmi":
+        image = args[-1]
+        if any(c["image"] == image for c in cs.values()):
+            fail("image is being used by a container")
+        if image in st["images"]:
+            st["images"].remove(image)
+    elif cmd == "ps":
+        for n, c in cs.items():
+            print(f"{n}\t{c['image']}\t{'Up' if c['running'] else 'Exited'}")
+    else:
+        fail(f"fake docker: unsupported command {cmd}")
+    save(st)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

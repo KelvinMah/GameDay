@@ -1,0 +1,82 @@
+#!/bin/bash
+# First-boot provisioning for the GameDay host (Amazon Linux 2023).
+# Rendered by Terraform; $${...} is an escaped shell variable.
+set -euxo pipefail
+exec > >(tee -a /var/log/gameday-bootstrap.log) 2>&1
+
+# ------------------------------------------------------------- packages
+dnf install -y docker jq amazon-cloudwatch-agent
+systemctl enable --now docker
+
+# --------------------------------------------------------- host config
+install -d -m 0755 /etc/gameday /opt/gameday/bin /var/lib/gameday /var/log/gameday
+cat > /etc/gameday/gameday.env <<'ENV'
+AWS_REGION=${region}
+PROJECT=${project}
+APP_ENV=${environment}
+ARTIFACTS_BUCKET=${artifacts_bucket}
+ECR_REPOSITORY_URL=${ecr_repository_url}
+APP_LOG_GROUP=${app_log_group}
+CONTAINER_NAME=${project}
+CONTAINER_PORT=${container_port}
+HOST_PORT=80
+CANARY_PORT=8081
+METRIC_NAMESPACE=${metric_namespace}
+CHAOS_ENABLED=${chaos_enabled}
+CHAOS_TOKEN_PARAM=${chaos_token_param}
+WATCHDOG_RESTART_LIMIT=${watchdog_restart_limit}
+STATE_DIR=/var/lib/gameday
+LOG_DIR=/var/log/gameday
+ENV
+chmod 0644 /etc/gameday/gameday.env
+
+# ------------------------------------------------------- host scripts
+aws s3 sync "s3://${artifacts_bucket}/host/" /opt/gameday/bin/ --delete --region "${region}"
+chmod 0755 /opt/gameday/bin/*.sh
+install -m 0644 /opt/gameday/bin/systemd/*.service /opt/gameday/bin/systemd/*.timer /etc/systemd/system/
+
+# ---------------------------------------------------- CloudWatch agent
+# Host memory/disk metrics plus deploy & watchdog logs. Container stdout is
+# shipped separately by Docker's awslogs driver.
+cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CWA'
+{
+  "agent": { "metrics_collection_interval": 60, "run_as_user": "root" },
+  "metrics": {
+    "namespace": "${metric_namespace}/Host",
+    "append_dimensions": { "InstanceId": "$${aws:InstanceId}" },
+    "metrics_collected": {
+      "mem":  { "measurement": ["mem_used_percent"] },
+      "disk": { "measurement": ["used_percent"], "resources": ["/"] }
+    }
+  },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          { "file_path": "/var/log/gameday/deploy.log",   "log_group_name": "${host_log_group}", "log_stream_name": "{instance_id}/deploy" },
+          { "file_path": "/var/log/gameday/watchdog.log", "log_group_name": "${host_log_group}", "log_stream_name": "{instance_id}/watchdog" },
+          { "file_path": "/var/log/gameday-bootstrap.log", "log_group_name": "${host_log_group}", "log_stream_name": "{instance_id}/bootstrap" }
+        ]
+      }
+    }
+  }
+}
+CWA
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+  -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+# ------------------------------------------------------------ watchdog
+systemctl daemon-reload
+systemctl enable --now gameday-watchdog.timer
+
+# ------------------------------------------------- initial deployment
+# A replacement instance comes up running the newest image already in ECR,
+# so recreating the host does not require a pipeline run.
+LATEST_TAG=$(aws ecr describe-images --region "${region}" --repository-name "${project}" \
+  --query 'sort_by(imageDetails[?imageTags!=`null`], &imagePushedAt)[-1].imageTags[0]' \
+  --output text 2>/dev/null || true)
+if [ -n "$LATEST_TAG" ] && [ "$LATEST_TAG" != "None" ]; then
+  /opt/gameday/bin/deploy.sh "$LATEST_TAG" || echo "initial deploy of $LATEST_TAG failed"
+else
+  echo "no images in ECR yet; waiting for the first pipeline deploy"
+fi

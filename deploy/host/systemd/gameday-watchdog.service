@@ -1,0 +1,11 @@
+[Unit]
+Description=GameDay health watchdog (single pass)
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/gameday/gameday.env
+ExecStart=/bin/bash -c '/opt/gameday/bin/watchdog.sh 2>>/var/log/gameday/watchdog.log'
+TimeoutStartSec=600
+Nice=-5

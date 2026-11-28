@@ -1,0 +1,13 @@
+# Repo-level config for tools/ and tests/ (the service has its own in app/).
+[tool.pytest.ini_options]
+testpaths = ["app/tests", "tests"]
+pythonpath = ["app"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+extend-exclude = ["app"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]

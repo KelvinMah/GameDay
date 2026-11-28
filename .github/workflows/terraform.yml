@@ -1,0 +1,99 @@
+name: terraform
+
+on:
+  pull_request:
+    paths: ["infra/**", "deploy/host/**"]
+  push:
+    branches: [main]
+    paths: ["infra/**", "deploy/host/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+concurrency:
+  group: terraform-state
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  TF_VAR_region: ${{ vars.AWS_REGION }}
+  TF_VAR_github_repo: ${{ github.repository }}
+  TF_VAR_alarm_email: ${{ vars.ALARM_EMAIL }}
+
+defaults:
+  run:
+    working-directory: infra/terraform
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      changes: ${{ steps.plan.outputs.exitcode == '2' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_TERRAFORM_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: backend config
+        run: printf '%s\n' "${{ secrets.TF_BACKEND_CONFIG }}" > backend.hcl
+      - run: terraform init -backend-config=backend.hcl
+      - id: plan
+        run: terraform plan -detailed-exitcode -out=tfplan -no-color | tee plan.txt
+        continue-on-error: true
+      - name: fail on plan error
+        if: steps.plan.outputs.exitcode == '1'
+        run: exit 1
+      - name: comment plan on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync('infra/terraform/plan.txt', 'utf8');
+            const summary = plan.split('\n').filter(l => /^Plan:|No changes/.test(l)).join('\n');
+            const body = `#### Terraform plan\n\`${summary || 'see logs'}\`\n<details><summary>Full plan</summary>\n\n\`\`\`\n${plan.slice(-60000)}\n\`\`\`\n</details>`;
+            await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: tfplan
+          path: infra/terraform/tfplan
+          retention-days: 3
+
+  apply:
+    needs: plan
+    if: github.event_name != 'pull_request' && needs.plan.outputs.changes == 'true'
+    runs-on: ubuntu-latest
+    environment: infrastructure # required reviewers gate the apply
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_TERRAFORM_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: printf '%s\n' "${{ secrets.TF_BACKEND_CONFIG }}" > backend.hcl
+      - run: terraform init -backend-config=backend.hcl
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+          path: infra/terraform
+      - name: apply (timed)
+        run: |
+          start=$(date +%s)
+          terraform apply -auto-approve tfplan
+          echo "### terraform apply took $(( $(date +%s) - start ))s" >> "$GITHUB_STEP_SUMMARY"
+      - name: outputs for GitHub variables
+        run: terraform output -json github_variables | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# The host scripts run with METRICS_DISABLED=1 and SKIP_ECR_LOGIN=1 in tests,
+# so any real aws call is a bug.
+echo "unexpected aws call: $*" >&2
+exit 1

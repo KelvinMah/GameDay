@@ -1,0 +1,167 @@
+name: gameday
+
+# Chaos drills against production, measured from outside the host.
+#
+#   crash            kill -9 the container's init process (simulated crash)
+#   unhealthy        flip /health to 503 via the chaos API (hung app)
+#   bad-deploy       ship a build whose /health always fails (canary must reject it)
+#   degraded-deploy  ship a build that passes the gate, then fails after 45s
+#                    (watchdog restarts, then automatically rolls back)
+#
+# automation=off is the baseline: Docker restart policy and the watchdog are
+# disabled and a human recovers by following docs/runbooks/manual-recovery.md
+# while this job keeps measuring.
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        type: choice
+        options: [crash, unhealthy, bad-deploy, degraded-deploy]
+        default: crash
+      automation:
+        type: choice
+        options: ["on", "off"]
+        default: "on"
+      repetitions:
+        description: How many times to repeat the drill
+        default: "3"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+  INSTANCE: ${{ vars.EC2_INSTANCE_ID }}
+  APP_URL: ${{ vars.APP_URL }}
+  SCENARIO: ${{ inputs.scenario }}
+  MODE: ${{ inputs.automation == 'on' && 'automated' || 'manual' }}
+
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: build fault-injection image
+        if: startsWith(inputs.scenario, 'bad-') || startsWith(inputs.scenario, 'degraded-')
+        id: fault_image
+        run: |
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${{ vars.ECR_REGISTRY }}"
+          if [ "$SCENARIO" = bad-deploy ]; then args="--build-arg FAIL_HEALTHCHECK=true"; else args="--build-arg FAIL_AFTER_SECONDS=45"; fi
+          # The tag doubles as APP_VERSION, which deploy.sh verifies on /version.
+          tag="gd-${SCENARIO}-${GITHUB_RUN_ID}"
+          # shellcheck disable=SC2086
+          docker build $args --build-arg APP_VERSION="$tag" --build-arg GIT_SHA="$GITHUB_SHA" \
+            -t "${{ vars.ECR_REGISTRY }}/$ECR_REPOSITORY:$tag" app
+          docker push "${{ vars.ECR_REGISTRY }}/$ECR_REPOSITORY:$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: baseline mode - disable self-healing
+        if: inputs.automation == 'off'
+        run: |
+          scripts/ci/ssm-run.sh "$INSTANCE" 60 \
+            "systemctl stop gameday-watchdog.timer && docker update --restart=no gameday"
+
+      - name: run drills
+        env:
+          FAULT_TAG: ${{ steps.fault_image.outputs.tag }}
+          REPS: ${{ inputs.repetitions }}
+        run: |
+          mkdir -p results
+          for i in $(seq 1 "$REPS"); do
+            echo "::group::drill $i/$REPS ($SCENARIO, $MODE)"
+            out="results/${SCENARIO}-${MODE}-${GITHUB_RUN_ID}-$i.json"
+            fault_at=$(date +%s.%N)
+
+            case "$SCENARIO" in
+              crash)
+                python tools/measure.py watch --url "$APP_URL" --scenario crash --mode "$MODE" \
+                  --fault-at "$fault_at" --timeout 1800 --out "$out" &
+                scripts/ci/ssm-run.sh "$INSTANCE" 60 \
+                  "kill -9 \$(docker inspect -f '{{.State.Pid}}' gameday)"
+                ;;
+              unhealthy)
+                token=$(aws ssm get-parameter --name "${{ vars.CHAOS_TOKEN_PARAM }}" --with-decryption \
+                  --query Parameter.Value --output text)
+                echo "::add-mask::$token"
+                python tools/measure.py watch --url "$APP_URL" --scenario unhealthy --mode "$MODE" \
+                  --fault-at "$fault_at" --timeout 1800 --out "$out" &
+                curl -fsS -X POST -H "X-Chaos-Token: $token" "$APP_URL/chaos/unhealthy"
+                ;;
+              bad-deploy)
+                # Success = users never notice: 100% availability while the canary is rejected.
+                python tools/measure.py availability --url "$APP_URL" --scenario bad-deploy \
+                  --mode "$MODE" --duration 120 --out "$out" &
+                set +e
+                scripts/ci/ssm-run.sh "$INSTANCE" 600 "/opt/gameday/bin/ssm-deploy.sh deploy $FAULT_TAG"
+                code=$?; set -e
+                [ "$code" = 2 ] || { echo "::error::expected canary rejection (exit 2), got $code"; exit 1; }
+                ;;
+              degraded-deploy)
+                prev=$(curl -fsS "$APP_URL/version" | jq -r .version)
+                scripts/ci/ssm-run.sh "$INSTANCE" 600 "/opt/gameday/bin/ssm-deploy.sh deploy $FAULT_TAG"
+                # Fault = the build starts failing FAIL_AFTER_SECONDS after it went live.
+                fault_at=$(python -c "import time; print(time.time() + 45 - 5)")
+                python tools/measure.py watch --url "$APP_URL" --scenario degraded-deploy --mode "$MODE" \
+                  --fault-at "$fault_at" --expect-failure-within 120 --until-version "$prev" \
+                  --timeout 1800 --out "$out" &
+                wait
+                now_live=$(curl -fsS "$APP_URL/version" | jq -r .version)
+                echo "live after drill: $now_live (was $prev before drill)"
+                [ "$MODE" = manual ] || [ "$now_live" = "$prev" ] || { echo "::error::not rolled back"; exit 1; }
+                # Later repetitions need a fresh "previous" release to roll back to.
+                [ "$i" -lt "$REPS" ] && scripts/ci/ssm-run.sh "$INSTANCE" 600 "/opt/gameday/bin/ssm-deploy.sh deploy $prev" || true
+                ;;
+            esac
+
+            if [ "$MODE" = manual ] && [ "$SCENARIO" != bad-deploy ]; then
+              echo "::notice::BASELINE: recover the service by hand now, following docs/runbooks/manual-recovery.md"
+            fi
+            wait
+            cat "$out"
+            # Each drill is an independent incident: clear the watchdog's restart
+            # window so repeated drills don't add up to a (correct, but unwanted
+            # here) flapping rollback.
+            [ "$SCENARIO" = unhealthy ] && scripts/ci/ssm-run.sh "$INSTANCE" 60 "rm -f /var/lib/gameday/restart_count" || true
+            echo "::endgroup::"
+            sleep 30 # let the alarm settle between drills
+          done
+
+      - name: restore self-healing
+        if: always() && inputs.automation == 'off'
+        run: |
+          scripts/ci/ssm-run.sh "$INSTANCE" 60 \
+            "docker update --restart=unless-stopped gameday; systemctl start gameday-watchdog.timer"
+
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "### GameDay: $SCENARIO ($MODE)"
+            python tools/report.py results/ || echo "_no comparable results yet (need both manual and automated runs)_"
+            echo
+            echo '```json'
+            cat results/*.json 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gameday-${{ inputs.scenario }}-${{ env.MODE }}-${{ github.run_id }}
+          path: results/

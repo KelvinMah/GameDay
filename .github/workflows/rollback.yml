@@ -1,0 +1,45 @@
+name: rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag (git SHA) to roll back to. Empty = previous release.
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: validate tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ -z "$TAG" || "$TAG" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || { echo "::error::bad tag"; exit 1; }
+      - name: roll back on host
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          start=$(date +%s)
+          scripts/ci/ssm-run.sh "${{ vars.EC2_INSTANCE_ID }}" 600 "/opt/gameday/bin/ssm-deploy.sh rollback $TAG"
+          echo "### rollback finished in $(( $(date +%s) - start ))s" >> "$GITHUB_STEP_SUMMARY"
+      - name: host status
+        if: always()
+        run: scripts/ci/ssm-run.sh "${{ vars.EC2_INSTANCE_ID }}" 60 "/opt/gameday/bin/ssm-deploy.sh status"

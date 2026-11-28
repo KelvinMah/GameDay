@@ -1,0 +1,107 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches-ignore: [main] # main runs CI through deploy.yml
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    name: app (lint + unit tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: app/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: pytest
+
+  host-scripts:
+    name: host scripts (shellcheck + behaviour tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -x -e SC1091 deploy/host/*.sh scripts/*/*.sh
+      - name: deploy / rollback / watchdog tests
+        run: |
+          pip install pytest
+          pytest -q tests/host
+
+  terraform:
+    name: terraform (fmt + validate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+      - run: terraform fmt -check -recursive infra
+      - name: validate main stack
+        working-directory: infra/terraform
+        run: terraform init -backend=false -input=false && terraform validate
+      - name: validate bootstrap
+        working-directory: infra/bootstrap
+        run: terraform init -backend=false -input=false && terraform validate
+
+  image:
+    name: docker image (build + smoke test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: app/Dockerfile
+          failure-threshold: warning
+      - uses: docker/setup-buildx-action@v3
+      - name: run tests inside the image
+        uses: docker/build-push-action@v6
+        with:
+          context: app
+          target: test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: build runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: app
+          load: true
+          tags: gameday:ci
+          build-args: |
+            APP_VERSION=ci
+            GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+      - name: smoke test (container health + API)
+        run: |
+          docker run -d --init --name smoke -p 8080:8080 gameday:ci
+          for i in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' smoke)" = healthy ] && break
+            sleep 2
+          done
+          docker inspect -f '{{.State.Health.Status}}' smoke | grep -qx healthy
+          curl -fsS localhost:8080/version | grep -q '"version":"ci"'
+          curl -fsS -X POST localhost:8080/api/games -H 'content-type: application/json' \
+            -d '{"home":"Canucks","away":"Flames"}' | grep -q '"id":1'
+      - if: always()
+        run: docker logs smoke || true

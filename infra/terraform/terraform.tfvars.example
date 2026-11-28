@@ -1,0 +1,7 @@
+region             = "us-west-2"
+environment        = "production"
+github_repo        = "KelvinMah/gameday"
+instance_type      = "t3.micro"
+alarm_email        = "you@example.com"
+allowed_http_cidrs = ["0.0.0.0/0"]
+chaos_enabled      = true
