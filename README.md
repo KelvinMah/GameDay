@@ -1,6 +1,5 @@
 # GameDay
 [![ci](https://github.com/KelvinMah/GameDay/actions/workflows/ci.yml/badge.svg)](https://github.com/KelvinMah/GameDay/actions/workflows/ci.yml)
-[![deploy](https://github.com/KelvinMah/GameDay/actions/workflows/deploy.yml/badge.svg)](https://github.com/KelvinMah/GameDay/actions/workflows/deploy.yml)
 
 A small scoreboard API wrapped in a production-style delivery and reliability
 setup on AWS. The service is deliberately simple; the project is everything
