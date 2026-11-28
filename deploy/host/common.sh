@@ -28,7 +28,10 @@ fi
 
 mkdir -p "$STATE_DIR" "$LOG_DIR"
 
+# Used by the scripts that source this file.
+# shellcheck disable=SC2034
 CURRENT_FILE="$STATE_DIR/current_tag"
+# shellcheck disable=SC2034
 PREVIOUS_FILE="$STATE_DIR/previous_tag"
 HISTORY_FILE="$STATE_DIR/history.log"
 

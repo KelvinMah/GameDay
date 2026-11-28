@@ -17,7 +17,7 @@
 # Every pass publishes HealthCheckFailed, which drives the CloudWatch alarm
 # and the deploy workflow's bake-period check.
 set -euo pipefail
-SCRIPT_NAME=watchdog
+export SCRIPT_NAME=watchdog
 source "$(dirname "$(readlink -f "$0")")/common.sh"
 
 : "${WATCHDOG_RESTART_LIMIT:=2}"

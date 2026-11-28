@@ -15,7 +15,7 @@
 # 5. On success, record current/previous tags for rollback.sh and the
 #    watchdog, publish DeployDurationSeconds, and prune old images.
 set -euo pipefail
-SCRIPT_NAME=deploy
+export SCRIPT_NAME=deploy
 source "$(dirname "$(readlink -f "$0")")/common.sh"
 
 TAG="${1:-}"

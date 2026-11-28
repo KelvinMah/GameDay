@@ -7,7 +7,7 @@
 # Goes through deploy.sh so the target is canaried and verified like any
 # other release; deploy.sh publishes the Rollback metric on success.
 set -euo pipefail
-SCRIPT_NAME=rollback
+export SCRIPT_NAME=rollback
 source "$(dirname "$(readlink -f "$0")")/common.sh"
 
 TARGET="${1:-$(read_state "$PREVIOUS_FILE")}"

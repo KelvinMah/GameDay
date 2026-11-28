@@ -3,14 +3,14 @@ name: ci
 on:
   pull_request:
   push:
-    branches-ignore: [main] # main runs CI through deploy.yml
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
